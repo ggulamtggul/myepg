@@ -209,6 +209,7 @@ class MYEPG:
     def epg_update_script(cls):
         try:
             logger.info('epg_update_script start()')
+            cls._ensure_epg2xml_tving_patch()
             
             plugin_path = os.path.dirname(__file__)
             file_folder_path = os.path.join(plugin_path, 'file')
@@ -264,6 +265,50 @@ class MYEPG:
             logger.exception(f'Exception:{str(e)}')
 
 
+
+
+    @classmethod
+    def _ensure_epg2xml_tving_patch(cls):
+        """epg2xml 티빙 provider 방어 패치를 생성 전에 적용한다.
+        컨테이너 재생성으로 패키지가 초기화돼도 매 실행마다 다시 적용된다.
+        응답이 JSON 객체가 아니면 전체 생성을 죽이지 않고 그 구간만 건너뛴다."""
+        try:
+            import importlib.util
+            spec = importlib.util.find_spec('epg2xml.providers.tving')
+            if not spec or not spec.origin:
+                return
+            with open(spec.origin, 'r', encoding='utf-8', newline='') as f:
+                src = f.read()
+            if 'isinstance(_data, dict)' in src:
+                return
+            old = (
+                '            _data = self.request(url=url, params=params, **kwargs)\n'
+                '            if _data["header"]["status"] != 200:\n'
+                '                raise requests.exceptions.RequestException\n'
+                '            _results.extend(_data["body"]["result"])\n'
+                '            if _data["body"]["has_more"] == "Y":'
+            )
+            new = (
+                '            _data = self.request(url=url, params=params, **kwargs)\n'
+                '            if not isinstance(_data, dict) or "header" not in _data or "body" not in _data:\n'
+                '                break\n'
+                '            if _data["header"].get("status") != 200:\n'
+                '                raise requests.exceptions.RequestException\n'
+                '            _results.extend(_data["body"].get("result") or [])\n'
+                '            if _data["body"].get("has_more") == "Y":'
+            )
+            # CRLF 파일이면 줄바꿈을 맞춰 치환
+            if old not in src and old.replace('\n', '\r\n') in src:
+                old = old.replace('\n', '\r\n')
+                new = new.replace('\n', '\r\n')
+            if old not in src:
+                logger.error('epg2xml 티빙 패치 대상 코드를 찾지 못했습니다.')
+                return
+            with open(spec.origin, 'w', encoding='utf-8', newline='') as f:
+                f.write(src.replace(old, new, 1))
+            logger.info('epg2xml 티빙 방어 패치 적용 완료')
+        except Exception as e:
+            logger.exception(f'epg2xml 티빙 패치 실패: {e}')
 
     @classmethod
     def _tvh_allowlist(cls, channel_json):
