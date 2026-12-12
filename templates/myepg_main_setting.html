@@ -27,6 +27,15 @@
       ]) }}
       {{ macros.m_hr() }}
 
+      {{ macros.setting_checkbox('use_tvh_channels', 'TVH 채널 목록 기준 수집', value=arg['use_tvh_channels'],
+      desc=[
+      'OFF : 선택한 제공자의 전체 채널로 epg 생성 (기존방식)',
+      'ON : tvh_m3u_plugin 채널 목록·매칭 정보에 있는 채널만 수집 (생성 시간 단축, 새 채널 자동 반영)'
+      ]) }}
+      {{ macros.setting_input_text('tvh_match_json_path', 'tvh 매칭 파일 경로', value=arg['tvh_match_json_path']) }}
+      {{ macros.setting_input_text('tvh_plugin_db_path', 'tvh 플러그인 DB 경로', value=arg['tvh_plugin_db_path']) }}
+      {{ macros.m_hr() }}
+
       {{ macros.setting_checkbox('use_alive_m3u', 'ALive m3uall 사용', value=arg['use_alive_m3u'], 
       desc=[
       'OFF : 선택한 제공자로 epg 생성 (기존방식)',
