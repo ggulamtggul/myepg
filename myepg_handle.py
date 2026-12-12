@@ -4,6 +4,7 @@ import subprocess
 import json
 import re
 import shutil
+import sqlite3
 from datetime import datetime
 import requests
 
@@ -32,6 +33,23 @@ providers = ['KT', 'LG', 'SK', 'DAUM', 'NAVER', 'WAVVE', 'TVING', 'SPOTV']
 priority = ['WAVVE', 'TVING', 'SPOTV', 'KT', 'LG', 'SK', 'DAUM', 'NAVER']
 
         
+
+def _norm_channel_name(s):
+    s = str(s).lower()
+    s = re.sub(r"[\s\-_+·.]", "", s)
+    s = re.sub(r"(uhd|fhd|hd)$", "", s)
+    return s
+
+
+def _parse_epg_id(epg_id):
+    if not epg_id or "." not in str(epg_id):
+        return None
+    sid, prov = str(epg_id).rsplit(".", 1)
+    prov = prov.upper()
+    if prov == "LGU":
+        prov = "LG"
+    return sid, prov
+
 class M3uParser:
     def __init__(self, text):
         self.text = text
@@ -246,6 +264,68 @@ class MYEPG:
             logger.exception(f'Exception:{str(e)}')
 
 
+
+    @classmethod
+    def _tvh_allowlist(cls, channel_json):
+        """tvh_m3u_plugin의 매칭 정보(match.json·override·채널 목록)로
+        수집할 제공사 채널(ServiceId) 집합을 만든다.
+        매칭된 채널 + 수동 지정 + 이름이 같은 예비 후보(채널당 제공사 최대 2곳)."""
+        import os as _os
+        match_path = (ModelSetting.get('tvh_match_json_path') or '').strip() or '/data/ff_tvh_m3u_epg_cache/myepg_tvh.match.json'
+        db_path = (ModelSetting.get('tvh_plugin_db_path') or '').strip() or '/data/db/tvh_m3u_plugin.db'
+        allow = {p: set() for p in providers}
+        names = []
+
+        def _add(epg_id):
+            parsed = _parse_epg_id(epg_id)
+            if not parsed:
+                return
+            sid, prov = parsed
+            if prov in allow and any(str(c.get('ServiceId')) == sid for c in channel_json.get(prov, {}).get('CHANNELS', [])):
+                allow[prov].add(sid)
+
+        try:
+            if _os.path.exists(match_path):
+                match = load_json(match_path)
+                for row in match.get('rows', []):
+                    if row.get('channel_name'):
+                        names.append(row['channel_name'])
+                    if row.get('matched') and row.get('source_channel_id'):
+                        _add(row['source_channel_id'])
+        except Exception as e:
+            logger.exception(f'tvh match.json 읽기 실패: {e}')
+        try:
+            if _os.path.exists(db_path):
+                con = sqlite3.connect(f'file:{db_path}?mode=ro', uri=True)
+                try:
+                    for (epg_id,) in con.execute("select epg_id from ff_tvh_m3u_epg_override"):
+                        _add(epg_id)
+                    for (name,) in con.execute("select name from ff_tvh_m3u_channel where enabled=1"):
+                        if name:
+                            names.append(name)
+                finally:
+                    con.close()
+        except Exception as e:
+            logger.exception(f'tvh 플러그인 DB 읽기 실패: {e}')
+
+        if not names:
+            return None
+        # 예비 후보: 이름이 같은 제공사 채널, 채널당 제공사 최대 2곳
+        order = {'SK': 0, 'LG': 1, 'KT': 2, 'WAVVE': 3, 'TVING': 4, 'DAUM': 5, 'NAVER': 6, 'SPOTV': 7}
+        by_norm = {}
+        for prov in providers:
+            for c in channel_json.get(prov, {}).get('CHANNELS', []):
+                by_norm.setdefault(_norm_channel_name(c.get('Name', '')), []).append((prov, str(c.get('ServiceId'))))
+        for name in dict.fromkeys(names):
+            key = _norm_channel_name(name)
+            cands = by_norm.get(key, [])
+            covered = {p for p, sid in cands if sid in allow.get(p, set())}
+            budget = max(0, 2 - len(covered))
+            rest = sorted([(order.get(p, 9), p, sid) for p, sid in cands if sid not in allow.get(p, set())])
+            for _, prov, sid in rest[:budget]:
+                allow[prov].add(sid)
+        return allow
+
     @classmethod
     def set_my_channels(cls, epg2xml_path, channel_path):
         try:
@@ -253,7 +333,28 @@ class MYEPG:
             epg2xml_json = load_json(epg2xml_path)
             channel_json = load_json(channel_path)
 
-            if not ModelSetting.get_bool('use_alive_m3u'):
+            if ModelSetting.get_bool('use_tvh_channels'):
+                # tvh_m3u_plugin 채널 목록 기준으로 수집 채널 축소
+                allow = cls._tvh_allowlist(channel_json)
+                if allow and sum(len(v) for v in allow.values()) > 0:
+                    for provider in providers:
+                        if ModelSetting.get_bool(provider):
+                            epg2xml_json[provider]['MY_CHANNELS'] = [
+                                c for c in channel_json[provider]['CHANNELS']
+                                if str(c.get('ServiceId')) in allow.get(provider, set())
+                            ]
+                        else:
+                            epg2xml_json[provider]['MY_CHANNELS'] = []
+                    logger.info('tvh 채널 기준 수집: ' + ', '.join(
+                        f"{p} {len(epg2xml_json[p]['MY_CHANNELS'])}" for p in providers))
+                else:
+                    logger.error('tvh 허용 목록을 만들 수 없어 기존 방식으로 생성합니다.')
+                    for provider in providers:
+                        if ModelSetting.get_bool(provider):
+                            epg2xml_json[provider]['MY_CHANNELS'] = channel_json[provider]['CHANNELS']
+                        else:
+                            epg2xml_json[provider]['MY_CHANNELS'] = []
+            elif not ModelSetting.get_bool('use_alive_m3u'):
                 # 기존 방식 
                 for provider in providers:
                     # logger.info(f'{provider} : {ModelSetting.get_bool(provider)}')
